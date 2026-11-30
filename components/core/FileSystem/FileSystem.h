@@ -39,6 +39,11 @@ public:
         int sdMOSIPin, int sdMISOPin, int sdCLKPin, int sdCSPin, bool defaultToSDIfAvailable,
         bool cacheFileSystemInfo, bool sdScanUsedAtBoot);
 
+    // SD card SPI clock in kHz (call before setup; default 20000 - the ESP-IDF default). Boards with long or
+    // unterminated SD lines, or no pull-ups, may need less; 400 is the slowest a card accepts and is useful
+    // when bringing up new hardware
+    void setSDFreqKHz(uint32_t sdFreqKHz) { _sdFreqKHz = sdFreqKHz; }
+
     // Service
     void loop();
 
@@ -208,6 +213,7 @@ private:
 
     // SD card
     void* _pSDCard = nullptr;
+    uint32_t _sdFreqKHz = 20000;
 
     // Cached file info
     class CachedFileInfo

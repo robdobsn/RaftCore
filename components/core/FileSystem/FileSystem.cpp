@@ -1601,6 +1601,8 @@ bool FileSystem::sdFileSystemSetup(bool enableSD, int sdMOSIPin, int sdMISOPin, 
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
 #pragma GCC diagnostic pop
+    if (_sdFreqKHz > 0)
+        host.max_freq_khz = _sdFreqKHz;
     sdmmc_card_t* pCard = nullptr;
 
     // Handle differences in ESP IDF versions
@@ -1663,18 +1665,28 @@ bool FileSystem::sdFileSystemSetup(bool enableSD, int sdMOSIPin, int sdMISOPin, 
     {
         if (ret == ESP_FAIL) 
         {
-            LOG_W(MODULE_PREFIX, "sdFileSystemSetup failed mount SD");
+            LOG_W(MODULE_PREFIX, "sdFileSystemSetup failed mount SD (card found but not mounted - not FAT12/16/32, exFAT is not supported)");
         } 
+        else if (ret == ESP_ERR_TIMEOUT)
+        {
+            LOG_W(MODULE_PREFIX, "sdFileSystemSetup failed to init SD (timeout at %dkHz) - card not answering: faulty card, bad contact, or lines/clock not suited to the wiring", 
+                        (int)host.max_freq_khz);
+        }
         else 
         {
-            LOG_I(MODULE_PREFIX, "sdFileSystemSetup failed to init SD (error %s)", esp_err_to_name(ret));
+            LOG_I(MODULE_PREFIX, "sdFileSystemSetup failed to init SD (error %s) - no card, or the lines are not connected", esp_err_to_name(ret));
         }
         return false;
     }
 
     // Save card info
     _pSDCard = pCard;
-    LOG_I(MODULE_PREFIX, "sdFileSystemSetup mounted ok");
+    LOG_I(MODULE_PREFIX, "sdFileSystemSetup mounted ok: %s %s %lluMB (%s) SPI clock %dkHz", 
+                pCard->cid.name, 
+                (pCard->ocr & SD_OCR_SDHC_CAP) ? "SDHC/SDXC" : "SDSC",
+                (unsigned long long)(((uint64_t)pCard->csd.capacity) * pCard->csd.sector_size / (1024 * 1024)),
+                (pCard->is_mmc ? "MMC" : "SD"),
+                (int)pCard->max_freq_khz);
 
     // SD ok
     RaftAtomicBool_set(_sdFsCache.isUsed, true);
