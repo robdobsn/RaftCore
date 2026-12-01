@@ -15,6 +15,9 @@
 //   to keep re-addressable devices off them. Hook-blocked addresses: those a DISABLED_CLAIM record claims (the
 //   identification hook isn't run there). A DISABLED record reserves nothing.
 // - Scan priority lists, from each record's scanPriority (as the generator built them).
+// - Identification slots: a type limited to some multiplexer slots (DevMan typeSettings "identSlots") is a candidate,
+//   and reserves or claims its addresses, only on those slots. The address-only lookups ignore the limit (as if on
+//   every slot); the lookups that take a slot apply it.
 // - Hardware type ID -> device type index (extended records first).
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -49,7 +52,21 @@ public:
     void build(uint32_t generation, uint32_t numBase, uint32_t numExtended, GetRecord getRecord, GetPolicy getPolicy,
                 GetStrength getStrength, GetScanPriority getScanPriority)
     {
+        build(generation, numBase, numExtended, getRecord, getPolicy, getStrength, getScanPriority,
+                [](DeviceTypeIndexType) { return (uint64_t)0; });
+    }
+
+    /// @brief Build the index, with identification slots
+    /// @param getIdentSlots function returning the slots a type is identified on for an index, as a bit mask (bit n
+    ///        for slot n, slot 0 the main bus), or 0 for every slot
+    template <typename GetRecord, typename GetPolicy, typename GetStrength, typename GetScanPriority,
+                typename GetIdentSlots>
+    void build(uint32_t generation, uint32_t numBase, uint32_t numExtended, GetRecord getRecord, GetPolicy getPolicy,
+                GetStrength getStrength, GetScanPriority getScanPriority, GetIdentSlots getIdentSlots)
+    {
         _generation = generation;
+        _slotLimits.clear();
+        memset(_slotLimitedBits, 0, sizeof(_slotLimitedBits));
 
         // Records in candidate order before identPriority is applied: extended (as added), then base
         std::vector<DeviceTypeIndexType> order;
@@ -88,6 +105,13 @@ public:
             if (policy == DeviceTypeRecord::POLICY_DISABLED)
                 continue;
             parseAddresses(pRec->addresses, addrList);
+            uint64_t identSlots = getIdentSlots(idx);
+            if (identSlots != 0)
+            {
+                _slotLimits.push_back({idx, identSlots});
+                for (int addr : addrList)
+                    setBit(_slotLimitedBits, addr);
+            }
             if (policy == DeviceTypeRecord::POLICY_DISABLED_CLAIM)
             {
                 // Not a candidate, but the address stays claimed
@@ -208,6 +232,67 @@ public:
                 indexes.push_back(entry.idx);
     }
 
+    /// @brief Check whether a type is identified on a slot (its identification slots, if limited, include it)
+    /// @param idx device type index
+    /// @param slotNum slot number (0 the main bus)
+    bool isIdentOnSlot(DeviceTypeIndexType idx, uint32_t slotNum) const
+    {
+        for (const SlotLimit& limit : _slotLimits)
+            if (limit.idx == idx)
+                return (slotNum < 64) && ((limit.slots & (1ull << slotNum)) != 0);
+        return true;
+    }
+
+    /// @brief Identification candidates for an address on a slot, in identification order (types limited to other
+    ///        slots left out)
+    /// @param addr address (without slot)
+    /// @param slotNum slot number (0 the main bus)
+    /// @param candidates (out) candidates
+    void getIdentCandidates(uint32_t addr, uint32_t slotNum, std::vector<DeviceTypeIndexType>& candidates) const
+    {
+        candidates.clear();
+        uint32_t count = 0;
+        const DeviceTypeIndexType* pCands = getIdentCandidates(addr, count);
+        for (uint32_t i = 0; i < count; i++)
+            if (!getBit(_slotLimitedBits, addr) || isIdentOnSlot(pCands[i], slotNum))
+                candidates.push_back(pCands[i]);
+    }
+
+    /// @brief Append the records that claim an address on a slot without being candidates (policy DISABLED_CLAIM)
+    void appendClaimOnly(uint32_t addr, uint32_t slotNum, std::vector<DeviceTypeIndexType>& indexes) const
+    {
+        for (const ClaimEntry& entry : _claimOnly)
+            if ((entry.addr == addr) && isIdentOnSlot(entry.idx, slotNum))
+                indexes.push_back(entry.idx);
+    }
+
+    /// @brief Check whether a record identifies or claims a device at this address on a slot
+    bool isAddrReserved(uint32_t addr, uint32_t slotNum) const
+    {
+        if (!getBit(_slotLimitedBits, addr))
+            return isAddrReserved(addr);
+        uint32_t count = 0;
+        const DeviceTypeIndexType* pCands = getIdentCandidates(addr, count);
+        for (uint32_t i = 0; i < count; i++)
+            if (isIdentOnSlot(pCands[i], slotNum))
+                return true;
+        for (const ClaimEntry& entry : _claimOnly)
+            if ((entry.addr == addr) && isIdentOnSlot(entry.idx, slotNum))
+                return true;
+        return false;
+    }
+
+    /// @brief Check whether the identification hook must not be run at an address on a slot
+    bool isAddrHookBlocked(uint32_t addr, uint32_t slotNum) const
+    {
+        if (!getBit(_slotLimitedBits, addr))
+            return isAddrHookBlocked(addr);
+        for (const ClaimEntry& entry : _claimOnly)
+            if ((entry.addr == addr) && isIdentOnSlot(entry.idx, slotNum))
+                return true;
+        return false;
+    }
+
     /// @brief Scan priority lists (list 0 is scanned most often)
     const std::vector<std::vector<uint8_t>>& getScanLists() const
     {
@@ -235,7 +320,7 @@ public:
     {
         uint32_t bytes = sizeof(*this) + _candStart.capacity() * sizeof(uint16_t) +
                 _candidates.capacity() * sizeof(DeviceTypeIndexType) + _hwTypeIds.capacity() * sizeof(HwTypeIdEntry) +
-                _claimOnly.capacity() * sizeof(ClaimEntry);
+                _claimOnly.capacity() * sizeof(ClaimEntry) + _slotLimits.capacity() * sizeof(SlotLimit);
         for (const auto& list : _scanLists)
             bytes += sizeof(list) + list.capacity();
         return bytes;
@@ -282,6 +367,15 @@ private:
     static constexpr uint32_t ADDR_BITMAP_WORDS = (MAX_ADDR + 32) / 32;
     uint32_t _reservedBits[ADDR_BITMAP_WORDS] = {};
     uint32_t _hookBlockedBits[ADDR_BITMAP_WORDS] = {};
+
+    // Types identified only on some slots (few, so a list), and the addresses such a type has
+    struct SlotLimit
+    {
+        DeviceTypeIndexType idx;
+        uint64_t slots;
+    };
+    std::vector<SlotLimit> _slotLimits;
+    uint32_t _slotLimitedBits[ADDR_BITMAP_WORDS] = {};
     static void setBit(uint32_t* pBits, uint32_t addr)
     {
         pBits[addr / 32] |= 1u << (addr % 32);

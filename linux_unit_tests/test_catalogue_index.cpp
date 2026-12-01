@@ -9,9 +9,12 @@
 //    identification candidates (before base records), identPriority orders candidates, probe-only records are
 //    not candidates, and hardware type IDs are looked up. The index is rebuilt when the generation changes and
 //    an index already held is unchanged.
+// 3. Identification slots (typeSettings identSlots): a type limited to some slots is a candidate, reserves its
+//    addresses and claims them only on those slots; the address-only lookups are unchanged.
 //
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <sstream>
@@ -351,6 +354,82 @@ static void testTypeScanPriority()
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// A type limited to some slots (DevMan "typeSettings" identSlots)
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static bool contains(const std::vector<DeviceTypeIndexType>& idxs, DeviceTypeIndexType idx)
+{
+    return std::find(idxs.begin(), idxs.end(), idx) != idxs.end();
+}
+
+static void testIdentSlots()
+{
+    printf("Running testIdentSlots...\n");
+    DeviceTypeRecords table;
+    uint32_t addr = findFreeAddr(table, 0x50);
+    char addrs[8];
+    snprintf(addrs, sizeof(addrs), "0x%02x", addr);
+    DeviceTypeIndexType idx = 0;
+    TEST_ASSERT(table.addRecord(makeRecord("SlotTest", addrs), idx) == DeviceTypeRecords::AddResult::Added, "added");
+
+    // No limit: a candidate and reserved on every slot
+    TEST_ASSERT(table.getIdentSlots(idx) == 0, "no limit to start with");
+    for (uint32_t slot : {0u, 1u, 7u, 63u})
+        TEST_ASSERT(contains(table.getIdentCandidates(addr, slot), idx) && table.isAddrReserved(addr, slot),
+                    "candidate and reserved on every slot");
+
+    // Limited to slot 7: only there; the address-only lookups still see it
+    uint32_t generation = table.getGeneration();
+    TEST_ASSERT(table.setIdentSlots("SlotTest", 1ull << 7), "limit to slot 7");
+    TEST_ASSERT(table.getGeneration() != generation, "generation changed");
+    TEST_ASSERT(table.getIdentSlots(idx) == (1ull << 7), "slot mask");
+    TEST_ASSERT(contains(table.getIdentCandidates(addr, 7), idx) && table.isAddrReserved(addr, 7), "slot 7");
+    TEST_ASSERT(table.getIdentCandidates(addr, 5).empty() && !table.isAddrReserved(addr, 5), "not slot 5");
+    TEST_ASSERT(table.getIdentCandidates(addr, 0).empty() && !table.isAddrReserved(addr, 0), "not the main bus");
+    TEST_ASSERT(contains(table.getIdentCandidates(addr), idx) && table.isAddrReserved(addr), "address-only unchanged");
+    TEST_ASSERT(table.getDeviceTypeIdxsForAddr(addr, 5).empty() && contains(table.getDeviceTypeIdxsForAddr(addr, 7), idx),
+                "known types by slot");
+    generation = table.getGeneration();
+    TEST_ASSERT(table.setIdentSlots("SlotTest", 1ull << 7) && (table.getGeneration() == generation), "unchanged: no new generation");
+
+    // Main bus and slot 63
+    TEST_ASSERT(table.setIdentSlots("SlotTest", 1ull | (1ull << 63)), "main bus and slot 63");
+    TEST_ASSERT(contains(table.getIdentCandidates(addr, 0), idx) && contains(table.getIdentCandidates(addr, 63), idx) &&
+                table.getIdentCandidates(addr, 7).empty(), "main bus and slot 63 only");
+    TEST_ASSERT(table.getIdentCandidates(addr, 64).empty(), "no slot beyond 63");
+
+    // Another type at the same address without a limit is a candidate on every slot, and keeps the address reserved
+    DeviceTypeIndexType otherIdx = 0;
+    TEST_ASSERT(table.addRecord(makeRecord("SlotOther", addrs), otherIdx) == DeviceTypeRecords::AddResult::Added, "other added");
+    std::vector<DeviceTypeIndexType> cands = table.getIdentCandidates(addr, 7);
+    TEST_ASSERT((cands.size() == 1) && (cands[0] == otherIdx) && table.isAddrReserved(addr, 7), "other on slot 7");
+    cands = table.getIdentCandidates(addr, 0);
+    TEST_ASSERT((cands.size() == 2) && contains(cands, idx) && contains(cands, otherIdx), "both on the main bus");
+    TEST_ASSERT(table.setPolicy("SlotOther", DeviceTypeRecord::POLICY_DISABLED) == DeviceTypeRecords::PolicyResult::Set, "other disabled");
+
+    // A limited type that claims its address (DISABLED_CLAIM) blocks the hook only on its slots
+    TEST_ASSERT(table.setPolicy("SlotTest", DeviceTypeRecord::POLICY_DISABLED_CLAIM) == DeviceTypeRecords::PolicyResult::Set, "claim");
+    TEST_ASSERT(table.isAddrHookBlocked(addr, 0) && table.isAddrReserved(addr, 0), "claimed on the main bus");
+    TEST_ASSERT(!table.isAddrHookBlocked(addr, 7) && !table.isAddrReserved(addr, 7), "not claimed on slot 7");
+    TEST_ASSERT(table.isAddrHookBlocked(addr), "address-only: claimed");
+    TEST_ASSERT(table.getDeviceTypeIdxsForAddr(addr, 0).size() == 1 && table.getDeviceTypeIdxsForAddr(addr, 7).empty(),
+                "claim-only known types by slot");
+    TEST_ASSERT(table.setPolicy("SlotTest", DeviceTypeRecord::POLICY_ENABLED) == DeviceTypeRecords::PolicyResult::Set, "enabled");
+
+    // Limit removed (0): every slot again
+    TEST_ASSERT(table.setIdentSlots("SlotTest", 0), "limit removed");
+    TEST_ASSERT(contains(table.getIdentCandidates(addr, 7), idx) && contains(table.getIdentCandidates(addr, 5), idx), "every slot");
+
+    // Errors
+    TEST_ASSERT(!table.setIdentSlots("NoSuchType", 1), "unknown key");
+
+    // Other addresses are unaffected (no limited record there)
+    DeviceTypeIndexType baseFirst = 0;
+    uint32_t baseAddr = findUsedAddr(table, baseFirst);
+    TEST_ASSERT(table.getIdentCandidates(baseAddr, 5) == table.getIdentCandidates(baseAddr), "other addresses unchanged");
+}
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // A bulk update (a device type file loading) increases the generation once; lookups see each record as it is added
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -398,6 +477,7 @@ int main(int argc, char** argv)
     testHwTypeIdAndGeneration();
     testHwTypeIdExactMatch();
     testTypeScanPriority();
+    testIdentSlots();
     testBulkUpdate();
     return testSummary("test_catalogue_index");
 }

@@ -38,6 +38,12 @@ public:
     ///       reservation
     std::vector<DeviceTypeIndexType> getDeviceTypeIdxsForAddr(BusElemAddrType addr) const;
 
+    /// @brief Get device types for an address on a slot (as above, leaving out types identified only on other slots
+    ///        - see setIdentSlots)
+    /// @param addr device address (without slot)
+    /// @param slotNum slot number (0 the main bus)
+    std::vector<DeviceTypeIndexType> getDeviceTypeIdxsForAddr(BusElemAddrType addr, uint32_t slotNum) const;
+
     ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
     /// @brief Get the catalogue index (lookups derived from all records), rebuilt if records have been added
     /// @return the index - it doesn't change, so it can be used without a lock for as long as it is held
@@ -90,11 +96,20 @@ public:
     /// @return device type indexes
     std::vector<DeviceTypeIndexType> getIdentCandidates(BusElemAddrType addr) const;
 
+    /// @brief Identification candidates for an address on a slot, in the order to try them (types identified only
+    ///        on other slots left out - see setIdentSlots)
+    /// @param addr address (without slot)
+    /// @param slotNum slot number (0 the main bus)
+    std::vector<DeviceTypeIndexType> getIdentCandidates(BusElemAddrType addr, uint32_t slotNum) const;
+
     /// @brief Records known at an address (records that identify a device there by address)
     std::vector<DeviceTypeIndexType> getKnownTypesAtAddr(BusElemAddrType addr) const;
+    std::vector<DeviceTypeIndexType> getKnownTypesAtAddr(BusElemAddrType addr, uint32_t slotNum) const;
 
-    /// @brief Check whether a record identifies a device at this address (re-addressable devices keep off it)
+    /// @brief Check whether a record identifies a device at this address (re-addressable devices keep off it). Without
+    ///        a slot, on any slot
     bool isAddrReserved(BusElemAddrType addr) const;
+    bool isAddrReserved(BusElemAddrType addr, uint32_t slotNum) const;
 
     ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
     /// @brief Get the record with a hardware type ID (the ID a device reports when probed by an identification
@@ -414,6 +429,16 @@ public:
     /// @brief Get a type's scan priority (the one set for the type, else its record's)
     uint8_t getScanPriority(DeviceTypeIndexType deviceTypeIndex) const;
 
+    /// @brief Limit a type to some slots (a board or product choice - DevMan "typeSettings" "identSlots"): it is
+    ///        identified, and reserves or claims its addresses, only on these slots
+    /// @param deviceTypeKey device type key
+    /// @param slotMask bit n for slot n (slot 0 the main bus); 0 for every slot (no limit)
+    /// @return false if there is no record with the key
+    bool setIdentSlots(const char* deviceTypeKey, uint64_t slotMask);
+
+    /// @brief Get the slots a type is identified on (bit n for slot n), 0 for every slot
+    uint64_t getIdentSlots(DeviceTypeIndexType deviceTypeIndex) const;
+
     /// @brief Protect a device type key: it can't be disabled, overridden or replaced (a system device expects it)
     void setProtected(const char* deviceTypeKey);
     bool isProtected(const char* deviceTypeKey) const;
@@ -473,6 +498,7 @@ public:
     /// @brief Check whether the identification hook must not be run at an address (a record there has the policy
     ///        DISABLED_CLAIM)
     bool isAddrHookBlocked(BusElemAddrType addr) const;
+    bool isAddrHookBlocked(BusElemAddrType addr, uint32_t slotNum) const;
 
     ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
     /// @brief Get device poll decode function
@@ -599,6 +625,9 @@ private:
     // Scan priorities set for types, by device type index (SCAN_PRIORITY_UNSET: the record's), under the mutex
     static constexpr uint8_t SCAN_PRIORITY_UNSET = 0xfe;
     std::vector<uint8_t> _scanPriorities;
+    // Identification slots set for types (typeSettings identSlots), by device type index; 0 for every slot
+    std::vector<uint64_t> _identSlots;
+    uint64_t identSlotsOf(DeviceTypeIndexType deviceTypeIndex) const;
     uint8_t scanPriorityOf(DeviceTypeIndexType deviceTypeIndex) const;
 
     // Protected device type keys, under the mutex

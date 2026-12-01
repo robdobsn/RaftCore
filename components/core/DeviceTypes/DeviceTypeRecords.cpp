@@ -83,6 +83,12 @@ std::vector<DeviceTypeIndexType> DeviceTypeRecords::getDeviceTypeIdxsForAddr(Bus
     return getKnownTypesAtAddr(addr);
 }
 
+/// @brief get device types for an address on a slot
+std::vector<DeviceTypeIndexType> DeviceTypeRecords::getDeviceTypeIdxsForAddr(BusElemAddrType addr, uint32_t slotNum) const
+{
+    return getKnownTypesAtAddr(addr, slotNum);
+}
+
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
 /// @brief Get the catalogue index, rebuilt if records have been added
 std::shared_ptr<const CatalogueIndex> DeviceTypeRecords::getCatalogueIndex() const
@@ -104,7 +110,8 @@ std::shared_ptr<const CatalogueIndex> DeviceTypeRecords::getCatalogueIndex() con
                     return pRec ? DeviceTypeGrammar::detectionStrength(
                                 DeviceTypeGrammar::compile(pRec->detectionValues, DeviceTypeGrammar::Field::Detection)) : -1;
                 },
-                [this](DeviceTypeIndexType idx) { return scanPriorityOf(idx); });
+                [this](DeviceTypeIndexType idx) { return scanPriorityOf(idx); },
+                [this](DeviceTypeIndexType idx) { return identSlotsOf(idx); });
         _catalogueIndex = pIndex;
 #ifdef DEBUG_DEVICE_INFO_PERFORMANCE
         LOG_I(MODULE_PREFIX, "getCatalogueIndex built generation %d in %d us, %d bytes", (int)generation,
@@ -127,6 +134,26 @@ std::vector<DeviceTypeIndexType> DeviceTypeRecords::getIdentCandidates(BusElemAd
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/// @brief Identification candidates for an address on a slot, in the order to try them
+std::vector<DeviceTypeIndexType> DeviceTypeRecords::getIdentCandidates(BusElemAddrType addr, uint32_t slotNum) const
+{
+    std::vector<DeviceTypeIndexType> candidates;
+    getCatalogueIndex()->getIdentCandidates(addr, slotNum, candidates);
+    return candidates;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/// @brief Records known at an address on a slot
+std::vector<DeviceTypeIndexType> DeviceTypeRecords::getKnownTypesAtAddr(BusElemAddrType addr, uint32_t slotNum) const
+{
+    std::shared_ptr<const CatalogueIndex> pIndex = getCatalogueIndex();
+    std::vector<DeviceTypeIndexType> known;
+    pIndex->getIdentCandidates(addr, slotNum, known);
+    pIndex->appendClaimOnly(addr, slotNum, known);
+    return known;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
 /// @brief Records known at an address
 std::vector<DeviceTypeIndexType> DeviceTypeRecords::getKnownTypesAtAddr(BusElemAddrType addr) const
 {
@@ -145,6 +172,12 @@ std::vector<DeviceTypeIndexType> DeviceTypeRecords::getKnownTypesAtAddr(BusElemA
 bool DeviceTypeRecords::isAddrReserved(BusElemAddrType addr) const
 {
     return getCatalogueIndex()->isAddrReserved(addr);
+}
+
+/// @brief Check whether a record identifies a device at this address on a slot
+bool DeviceTypeRecords::isAddrReserved(BusElemAddrType addr, uint32_t slotNum) const
+{
+    return getCatalogueIndex()->isAddrReserved(addr, slotNum);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1335,6 +1368,42 @@ uint8_t DeviceTypeRecords::scanPriorityOf(DeviceTypeIndexType deviceTypeIndex) c
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/// @brief Limit a type to some slots (0 for every slot)
+bool DeviceTypeRecords::setIdentSlots(const char* deviceTypeKey, uint64_t slotMask)
+{
+    DeviceTypeIndexType deviceTypeIndex = DEVICE_TYPE_INDEX_INVALID;
+    if (!getRecord(deviceTypeKey, deviceTypeIndex))
+        return false;
+    if (!RaftMutex_lock(_extRecordsMutex, RAFT_MUTEX_WAIT_FOREVER))
+        return false;
+    if (identSlotsOf(deviceTypeIndex) != slotMask)
+    {
+        if (_identSlots.size() <= deviceTypeIndex)
+            _identSlots.resize(deviceTypeIndex + 1, 0);
+        _identSlots[deviceTypeIndex] = slotMask;
+        noteChange();
+    }
+    RaftMutex_unlock(_extRecordsMutex);
+    return true;
+}
+
+/// @brief Get the slots a type is identified on (0 for every slot)
+uint64_t DeviceTypeRecords::getIdentSlots(DeviceTypeIndexType deviceTypeIndex) const
+{
+    if (!RaftMutex_lock(_extRecordsMutex, RAFT_MUTEX_WAIT_FOREVER))
+        return 0;
+    uint64_t slotMask = identSlotsOf(deviceTypeIndex);
+    RaftMutex_unlock(_extRecordsMutex);
+    return slotMask;
+}
+
+/// @brief The slots a type is identified on. Assumes the mutex is held
+uint64_t DeviceTypeRecords::identSlotsOf(DeviceTypeIndexType deviceTypeIndex) const
+{
+    return deviceTypeIndex < _identSlots.size() ? _identSlots[deviceTypeIndex] : 0;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
 /// @brief Protect a device type key
 void DeviceTypeRecords::setProtected(const char* deviceTypeKey)
 {
@@ -1406,6 +1475,12 @@ const char* DeviceTypeRecords::getRecordSourceStr(RecordSource source)
 bool DeviceTypeRecords::isAddrHookBlocked(BusElemAddrType addr) const
 {
     return getCatalogueIndex()->isAddrHookBlocked(addr);
+}
+
+/// @brief Check whether the identification hook must not be run at an address on a slot
+bool DeviceTypeRecords::isAddrHookBlocked(BusElemAddrType addr, uint32_t slotNum) const
+{
+    return getCatalogueIndex()->isAddrHookBlocked(addr, slotNum);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
