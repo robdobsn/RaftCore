@@ -24,6 +24,16 @@ public:
     void addTopic(const char* topicName, bool isInbound, const char* topicPath, uint8_t qos);
     void getTopicNames(std::vector<String>& topicNames, bool includeInbound, bool includeOutbound);
 
+    // True when connected and no earlier frame is still partly unsent
+    bool canPublish() const
+    {
+        return (_connState == MQTT_STATE_MQTT_CONNECTED) && _txPending.empty();
+    }
+    bool isConnected() const
+    {
+        return _connState == MQTT_STATE_MQTT_CONNECTED;
+    }
+
     // Default Port
     static const uint32_t DEFAULT_MQTT_PORT = 1883;
 
@@ -95,6 +105,13 @@ private:
     void socketConnect();
     bool getRxData(std::vector<uint8_t>& rxData, bool& isError, bool& connClosed);
     bool sendTxData(std::vector<uint8_t>& txData, bool& isError, bool& connClosed);
+    bool flushTxPending(bool& isError);
+    void closeAfterError();
+
+    // Bytes of already-started frames that the (non-blocking) socket has not yet
+    // accepted. They must go out before anything else or the broker's framing breaks.
+    std::vector<uint8_t> _txPending;
+    static const uint32_t MQTT_TX_PENDING_MAX_BYTES = 8192;
     void subscribeToTopics();
 
     // Debug

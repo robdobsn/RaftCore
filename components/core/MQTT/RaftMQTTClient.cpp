@@ -7,6 +7,7 @@
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #include <vector>
+#include <errno.h>
 #if defined(ARDUINO_ARCH_ESP32)
 #include "Arduino.h"
 #endif
@@ -227,6 +228,9 @@ void RaftMQTTClient::loop()
         }
         case MQTT_STATE_MQTT_CONNECTED:
         {
+            // Finish sending any partly-sent frame first
+            flushTxPending(isError);
+
             // Check for keep-alive
             if (Raft::isTimeout(millis(), _lastKeepAliveMs, _keepAliveSecs * 500))
             {
@@ -256,18 +260,14 @@ void RaftMQTTClient::loop()
     }
 
     // Error handling
-    if (isError || connClosed)
+    if (isError)
     {
-        if (isError)
-        {
-            close(_clientHandle);
-            if (Raft::isTimeout(millis(), _internalClosedErrorLastTime, INTERNAL_ERROR_LOG_MIN_GAP_MS))
-            {
-                _internalClosedErrorLastTime = millis();
-                ESP_LOGW(MODULE_PREFIX, "loop ERROR connId %d CLOSED", _clientHandle);
-            }
-        }
+        closeAfterError();
+    }
+    else if (connClosed)
+    {
         // Conn closed so we'll need to retry sometime later
+        _txPending.clear();
         _connState = MQTT_STATE_DISCONNECTED;
         _lastConnStateChangeMs = millis();
     }
@@ -285,6 +285,7 @@ void RaftMQTTClient::disconnect()
 
     // Close socket
     close(_clientHandle);
+    _txPending.clear();
 #ifdef DEBUG_MQTT_CONNECTION
     ESP_LOGI(MODULE_PREFIX, "disconnect connId %d CLOSED", _clientHandle);
 #endif
@@ -301,6 +302,15 @@ bool RaftMQTTClient::publishToTopic(const String& topicName, const String& msgSt
     // Check connected
     if (_connState != MQTT_STATE_MQTT_CONNECTED)
         return false;
+
+    // Don't start a new frame until any partly-sent one has gone (caller retries later)
+    bool isError = false;
+    if (!flushTxPending(isError))
+    {
+        if (isError)
+            closeAfterError();
+        return false;
+    }
 
     // Find topic
     String topicFilter = "";
@@ -320,9 +330,13 @@ bool RaftMQTTClient::publishToTopic(const String& topicName, const String& msgSt
     _mqttProtocol.encodeMQTTPublish(msgBuf, topicFilter.c_str(), msgStr.c_str());
 
     // Send packet
-    bool isError = false;
     bool connClosed = false;
-    return sendTxData(msgBuf, isError, connClosed);
+    if (!sendTxData(msgBuf, isError, connClosed))
+    {
+        closeAfterError();
+        return false;
+    }
+    return true;
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -366,6 +380,7 @@ void RaftMQTTClient::socketConnect()
 #ifdef DEBUG_MQTT_SOCKET_CREATE
     ESP_LOGI(MODULE_PREFIX, "sockConn creating socket");
 #endif
+    _txPending.clear();
     _clientHandle = socket(AF_INET, SOCK_STREAM, 0);
     if (_clientHandle < 0)
     {
@@ -507,39 +522,83 @@ bool RaftMQTTClient::getRxData(std::vector<uint8_t>& rxData, bool& isError, bool
 // Send data over socket
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+/// @brief Queue a complete MQTT frame and send as much as the socket will take now
+/// @return true if the frame was accepted (it may still be partly queued); false on hard error
+/// @note The socket is non-blocking so send() may accept only part of a frame. Any remainder
+///       is kept in _txPending and sent before anything else - dropping it would leave the
+///       broker expecting the rest of the frame and it would swallow the next frame as payload.
 bool RaftMQTTClient::sendTxData(std::vector<uint8_t>& txData, bool& isError, bool& connClosed)
 {
-    int rslt = send(_clientHandle, txData.data(), txData.size(), 0);
     connClosed = false;
     isError = false;
-    if (rslt < 0)
+
+#ifdef DEBUG_SEND_DATA
+    String txDataStr;
+    Raft::getHexStrFromBytes(txData.data(), txData.size(), txDataStr);
+    ESP_LOGI(MODULE_PREFIX, "sendTxData len %d pendingBefore %d %s", txData.size(), _txPending.size(), txDataStr.c_str());
+#endif
+
+    // Guard against unbounded growth if the broker stops reading
+    if (_txPending.size() + txData.size() > MQTT_TX_PENDING_MAX_BYTES)
     {
-        if (Raft::isTimeout(millis(), _internalTxDataSendErrorLastTime, INTERNAL_ERROR_LOG_MIN_GAP_MS))
-        {
-            _internalTxDataSendErrorLastTime = millis();
-            ESP_LOGW(MODULE_PREFIX, "sendTxData send error %d", errno);
-        }
+        ESP_LOGW(MODULE_PREFIX, "sendTxData tx backlog %d + %d bytes too large - closing connection",
+                    _txPending.size(), txData.size());
         isError = true;
         return false;
     }
-    else if (rslt != txData.size())
+    _txPending.insert(_txPending.end(), txData.begin(), txData.end());
+    flushTxPending(isError);
+    return !isError;
+}
+
+/// @brief Send as much of _txPending as the socket will accept
+/// @return true if nothing remains pending
+bool RaftMQTTClient::flushTxPending(bool& isError)
+{
+    while (!_txPending.empty())
     {
-        if (Raft::isTimeout(millis(), _internalTxDataSendLenLastTime, INTERNAL_ERROR_LOG_MIN_GAP_MS))
+        int rslt = send(_clientHandle, _txPending.data(), _txPending.size(), 0);
+        if (rslt < 0)
         {
-            _internalTxDataSendLenLastTime = millis();
-            ESP_LOGW(MODULE_PREFIX, "sendTxData sent length %d != frame length %d", rslt, txData.size());
+            // Socket buffer full - try again on a later loop
+            if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
+                return false;
+            if (Raft::isTimeout(millis(), _internalTxDataSendErrorLastTime, INTERNAL_ERROR_LOG_MIN_GAP_MS))
+            {
+                _internalTxDataSendErrorLastTime = millis();
+                ESP_LOGW(MODULE_PREFIX, "flushTxPending send error %d", errno);
+            }
+            isError = true;
+            return false;
         }
-        return true;
+        if (rslt == 0)
+            return false;
+        if ((size_t)rslt < _txPending.size())
+        {
+            if (Raft::isTimeout(millis(), _internalTxDataSendLenLastTime, INTERNAL_ERROR_LOG_MIN_GAP_MS))
+            {
+                _internalTxDataSendLenLastTime = millis();
+                ESP_LOGW(MODULE_PREFIX, "flushTxPending partial send %d of %d bytes - remainder queued",
+                            rslt, _txPending.size());
+            }
+        }
+        _txPending.erase(_txPending.begin(), _txPending.begin() + rslt);
     }
-
-#ifdef DEBUG_SEND_DATA
-    // Debug
-    String txDataStr;
-    Raft::getHexStrFromBytes(txData.data(), txData.size(), txDataStr);
-    ESP_LOGI(MODULE_PREFIX, "sendTxData %s %s", rslt == txData.size() ? "OK" : "FAIL", txDataStr.c_str());
-#endif
-
     return true;
+}
+
+/// @brief Close the socket after an error and return to the disconnected state
+void RaftMQTTClient::closeAfterError()
+{
+    close(_clientHandle);
+    _txPending.clear();
+    if (Raft::isTimeout(millis(), _internalClosedErrorLastTime, INTERNAL_ERROR_LOG_MIN_GAP_MS))
+    {
+        _internalClosedErrorLastTime = millis();
+        ESP_LOGW(MODULE_PREFIX, "ERROR connId %d CLOSED", _clientHandle);
+    }
+    _connState = MQTT_STATE_DISCONNECTED;
+    _lastConnStateChangeMs = millis();
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
