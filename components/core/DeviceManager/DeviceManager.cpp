@@ -175,7 +175,7 @@ void DeviceManager::applyTypeTableConfig(RaftJsonIF& devManConfig)
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-/// @brief Set the scan priorities of DevMan "typeSettings" on their types
+/// @brief Set the scan priorities and identification slots of DevMan "typeSettings" on their types
 /// @param reportUnknown log the settings for keys that aren't device types (after the type file is loaded)
 void DeviceManager::applyTypeScanPriorities(bool reportUnknown)
 {
@@ -185,6 +185,8 @@ void DeviceManager::applyTypeScanPriorities(bool reportUnknown)
         bool known = deviceTypeRecords.getRecord(entry.typeKey.c_str(), deviceTypeIndex) != nullptr;
         if (known && (entry.scanPriority != DeviceTypeSettings::SCAN_PRIORITY_UNSET))
             deviceTypeRecords.setScanPriority(entry.typeKey.c_str(), (uint8_t)entry.scanPriority);
+        if (known && (entry.identSlots != 0))
+            deviceTypeRecords.setIdentSlots(entry.typeKey.c_str(), entry.identSlots);
         if (!known && reportUnknown)
             LOG_I(MODULE_PREFIX, "typeSettings %s: not a device type in this build", entry.typeKey.c_str());
     }

@@ -251,6 +251,7 @@ record - is a choice for the board or product the device is fitted to, not a pro
 | Poll interval and samples kept | Defaults in the record (`pollInfo.i`, `s`); the right rate depends on the product (a data logger, a dashboard) | `typeSettings` (`intervalUs`, `numSamples`) |
 | Sample rate set through a `_conf.rate` action | The record lists what the device can do (`map`); which one is used is a choice | `typeSettings` (`sampleRateHz`) |
 | Scan priority | Whether the device is expected to be hot-plugged depends on the product (54 of 62 records say "high") | `typeSettings` (`scanPriority`) |
+| Slots a type is identified on | A chip fitted on the board at a known slot (a fuel gauge) shouldn't be detected elsewhere, where its detection could reach a plug-in module at the same address (added 2026-12-01) | `typeSettings` (`identSlots`) |
 
 **`typeSettings`** is a DevMan setting in the SysType's configuration (`SysTypes.json`), next to `typePolicy`:
 
@@ -271,6 +272,11 @@ record - is a choice for the board or product the device is fitted to, not a pro
   (Stage 10, `save=1`); a `devconfig` sent while running.
 - **`scanPriority`** (`high`, `medium`, `low` or `none`) isn't a device setting. It is set on the type, as
   `typePolicy` is: the catalogue index (the scanner's priority lists) uses it in place of the record's.
+- **`identSlots`** (slot numbers, slot 0 the main bus) isn't a device setting either. It is set on the type: the
+  catalogue index makes the record a candidate, and lets it reserve or claim its addresses, only on those slots. The
+  lookups that take a slot (`getIdentCandidates(addr, slotNum)` and the others) apply it; RaftI2C's identification
+  uses them. Added 2026-12-01 for Axiom's BQ27Z746 fuel gauge (0x55 on slot 7), whose detection writes to the chip
+  while 0x55 is an RSAO address on the plug-in slots.
 - **Why the SysType's runtime configuration** and not the record or `DeviceTypeSources.json`:
   - SysTypes is where the board is described (bus pins, multiplexers, `typePolicy`);
   - it applies to compiled records and to records from a type file alike, which matters for builds with no compiled

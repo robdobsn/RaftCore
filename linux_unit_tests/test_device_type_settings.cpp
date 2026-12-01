@@ -5,6 +5,7 @@
 // - Settings are read for each type, with values given as numbers or text; busHzSlots as a list or text.
 // - Unknown setting names and invalid values are reported and left out.
 // - scanPriority is read as a level (high, medium, low, none), not as a devconfig setting.
+// - identSlots is read as a slot mask (slot 0 the main bus), not as a devconfig setting; at least one slot.
 // - Layering: the device's own settings replace the type's with the same name.
 // - Names starting with "_" (notes) are ignored.
 //
@@ -72,6 +73,27 @@ static void testProblems()
     TEST_ASSERT(settings.all().empty(), "no settings");
 }
 
+static void testIdentSlots()
+{
+    printf("Running testIdentSlots...\n");
+    RaftJson config(R"({"typeSettings":{"BQ27Z746":{"identSlots":"7"},"A":{"identSlots":[0,5,63],"busHz":100000},
+        "Bad1":{"identSlots":""},"Bad2":{"identSlots":"64"},"Bad3":{"identSlots":"main"}}})");
+    DeviceTypeSettings settings;
+    std::vector<String> problems;
+    settings.parse(config, "typeSettings", problems);
+    TEST_ASSERT(problems.size() == 3, ("three problems, got " + std::to_string(problems.size())).c_str());
+    const DeviceTypeSettings::Entry* pBq = settings.find("BQ27Z746");
+    TEST_ASSERT(pBq && (pBq->identSlots == (1ull << 7)) && pBq->devConfig.empty(), "slot 7, not a devconfig setting");
+    const DeviceTypeSettings::Entry* pA = settings.find("A");
+    TEST_ASSERT(pA && (pA->identSlots == (1ull | (1ull << 5) | (1ull << 63))) && (pA->devConfig.size() == 1),
+                "main bus, slots 5 and 63 as a list");
+    for (const char* bad : {"Bad1", "Bad2", "Bad3"})
+    {
+        const DeviceTypeSettings::Entry* pBad = settings.find(bad);
+        TEST_ASSERT(pBad && (pBad->identSlots == 0), "invalid identSlots left out (every slot)");
+    }
+}
+
 static void testLayer()
 {
     printf("Running testLayer...\n");
@@ -90,6 +112,7 @@ int main()
 {
     testParse();
     testProblems();
+    testIdentSlots();
     testLayer();
     return testSummary("test_device_type_settings");
 }
