@@ -278,6 +278,25 @@ private:
     // Ethernet
 #ifdef ETHERNET_IS_ENABLED
     esp_eth_handle_t _ethernetHandle = nullptr;
+
+    // Ethernet diagnostics (see ethDiagLoop)
+    uint32_t _ethDiagLastCheckMs = 0;
+    uint32_t _ethDiagLastReportMs = 0;
+    uint32_t _ethDiagLastRxPkts = 0;
+    uint32_t _ethDiagLastRxChangeMs = 0;
+    int _ethDiagLastState = -1;
+    uint32_t _ethDiagEventsPending = 0;
+    static const uint32_t ETH_DIAG_EVT_START = 0x01;
+    static const uint32_t ETH_DIAG_EVT_LINK_UP = 0x02;
+    static const uint32_t ETH_DIAG_EVT_GOT_IP = 0x04;
+    static const uint32_t ETH_DIAG_EVT_LINK_DOWN = 0x08;
+    static const uint32_t ETH_DIAG_EVT_LOST_IP = 0x10;
+    static const uint32_t ETH_DIAG_EVT_STOP = 0x20;
+    static const uint32_t ETH_DIAG_CHECK_MS = 5000;
+    static const uint32_t ETH_DIAG_REPORT_MS = 30000;
+    static const uint32_t ETH_DIAG_RX_STALL_MS = 60000;
+    void ethDiagLoop();
+    bool ethReadPhyReg(uint32_t regAddr, uint32_t& regVal);
 #endif
     String _ethIPV4Addr;
     String _ethMACAddress;

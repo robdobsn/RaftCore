@@ -15,6 +15,10 @@
 #include "freertos/queue.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "lwip/stats.h"
 #include "esp_wifi.h"
 #include "esp_idf_version.h"
 #include "nvs_flash.h"
@@ -186,6 +190,10 @@ bool NetworkSystem::setup(const NetworkSettings& networkSettings)
     // Is setup
     _isSetup = true;
 
+    // Record why we last reset - helps tell crashes/watchdog/brownout from power cycles
+    LOG_W(MODULE_PREFIX, "setup reset reason %d (1=power-on 3=sw 4=panic 5=int-wdt 6=task-wdt 7=wdt 9=brownout)",
+                (int)esp_reset_reason());
+
     // Check if no network enabled
     if (!(_networkSettings.enableEthernet || 
           _networkSettings.enableWifiSTAMode || 
@@ -243,6 +251,11 @@ bool NetworkSystem::setup(const NetworkSettings& networkSettings)
 
 void NetworkSystem::loop()
 {
+#ifdef ETHERNET_IS_ENABLED
+    // Ethernet health diagnostics (serial/log only - no recovery action)
+    ethDiagLoop();
+#endif
+
     // Dispatch any pending SNTP sync notification posted from the tcpip thread
     if (_sntpSyncPendingNotify)
     {
@@ -1785,6 +1798,107 @@ void NetworkSystem::wifiEventHandler(void *pArg, int32_t eventId, void *pEventDa
 
 #ifdef ETHERNET_IS_ENABLED
 
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Ethernet diagnostics
+// Every ETH_DIAG_REPORT_MS logs an "EthDiag" line; logs a WARN immediately when the health state
+// changes. States: ok, link-down (PHY reports no link), rx-stalled (PHY link up but no IP/ARP packets
+// received for ETH_DIAG_RX_STALL_MS - suggests stuck EMAC/DMA), phy-dead (MDIO reads fail or return
+// 0x0000/0xFFFF - PHY unpowered/unclocked; note a dead PHY can still look "linked" to the driver).
+// Packet counts need CONFIG_LWIP_STATS=y (otherwise shown as 0 and rx-stalled is never reported).
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+bool NetworkSystem::ethReadPhyReg(uint32_t regAddr, uint32_t& regVal)
+{
+    regVal = 0;
+    esp_eth_phy_reg_rw_data_t rw = { .reg_addr = regAddr, .reg_value_p = &regVal };
+    return esp_eth_ioctl(_ethernetHandle, ETH_CMD_READ_PHY_REG, &rw) == ESP_OK;
+}
+
+void NetworkSystem::ethDiagLoop()
+{
+    if (!_isSetup || !_ethernetHandle)
+        return;
+
+    // Log ethernet events flagged by the event handlers (logging is deferred to here so it
+    // doesn't use the small sys_evt task stack). Order within one loop pass is not preserved.
+    uint32_t evts = __atomic_exchange_n(&_ethDiagEventsPending, 0, __ATOMIC_RELAXED);
+    if (evts)
+    {
+        LOG_W(MODULE_PREFIX, "EthEvent%s%s%s%s%s%s MAC %s IP %s",
+                (evts & ETH_DIAG_EVT_START) ? " started" : "",
+                (evts & ETH_DIAG_EVT_LINK_UP) ? " link-up" : "",
+                (evts & ETH_DIAG_EVT_GOT_IP) ? " got-IP" : "",
+                (evts & ETH_DIAG_EVT_LINK_DOWN) ? " LINK-DOWN" : "",
+                (evts & ETH_DIAG_EVT_LOST_IP) ? " LOST-IP" : "",
+                (evts & ETH_DIAG_EVT_STOP) ? " stopped" : "",
+                getConnInfoStr(_ethMACAddress).c_str(), getConnInfoStr(_ethIPV4Addr).c_str());
+        _ethDiagLastCheckMs = 0;  // also take a diagnostic snapshot now
+    }
+
+    uint32_t nowMs = millis();
+    if (!Raft::isTimeout(nowMs, _ethDiagLastCheckMs, ETH_DIAG_CHECK_MS))
+        return;
+    _ethDiagLastCheckMs = nowMs;
+
+    // PHY registers: BMCR, BMSR (read twice - link bit latches low), PHY ID1 (LAN87xx = 0x0007),
+    // LAN87xx mode control/status (0x11, bit1 ENERGYON) and special control/status (0x1F, bit12 autoneg done)
+    uint32_t bmcr = 0, bmsr = 0, id1 = 0, mcsr = 0, pscsr = 0;
+    bool readOk = ethReadPhyReg(0x00, bmcr);
+    readOk = ethReadPhyReg(0x01, bmsr) && readOk;
+    readOk = ethReadPhyReg(0x01, bmsr) && readOk;
+    readOk = ethReadPhyReg(0x02, id1) && readOk;
+    readOk = ethReadPhyReg(0x11, mcsr) && readOk;
+    readOk = ethReadPhyReg(0x1F, pscsr) && readOk;
+    bool phyDead = !readOk || (id1 == 0xFFFF) || (id1 == 0x0000);
+    bool phyLink = !phyDead && (bmsr & 0x0004);
+
+    // Packet counters (all interfaces; on an ethernet-only device that is the ethernet port)
+    uint32_t rxPkts = 0, txPkts = 0, rxDrop = 0;
+    bool rxStalled = false;
+#if LWIP_STATS && IP_STATS && ETHARP_STATS
+    rxPkts = lwip_stats.ip.recv + lwip_stats.etharp.recv;
+    txPkts = lwip_stats.ip.xmit + lwip_stats.etharp.xmit;
+    rxDrop = lwip_stats.ip.drop + lwip_stats.etharp.drop;
+    if ((rxPkts != _ethDiagLastRxPkts) || (_ethDiagLastRxChangeMs == 0))
+    {
+        _ethDiagLastRxPkts = rxPkts;
+        _ethDiagLastRxChangeMs = nowMs;
+    }
+    rxStalled = phyLink && Raft::isTimeout(nowMs, _ethDiagLastRxChangeMs, ETH_DIAG_RX_STALL_MS);
+#endif
+
+    // Driver view
+    uint connBits = xEventGroupClearBits(_networkRTOSEventGroup, 0);
+    bool drvLink = connBits & ETH_CONNECTED_BIT;
+    bool hasIP = connBits & ETH_IP_CONNECTED_BIT;
+
+    char diagStr[300];
+    snprintf(diagStr, sizeof(diagStr),
+            "EthDiag upS %u drvLink %d IP %d(%s) phyRd %d bmcr %04x bmsr %04x id1 %04x mcsr %04x pscsr %04x "
+            "rxPkts %u txPkts %u rxDrop %u rxIdleS %u heap %u minHeap %u dmaFree %u",
+            (unsigned)(esp_timer_get_time() / 1000000), drvLink, hasIP, getConnInfoStr(_ethIPV4Addr).c_str(), readOk,
+            (unsigned)bmcr, (unsigned)bmsr, (unsigned)id1, (unsigned)mcsr, (unsigned)pscsr,
+            (unsigned)rxPkts, (unsigned)txPkts, (unsigned)rxDrop,
+            (unsigned)((nowMs - _ethDiagLastRxChangeMs) / 1000),
+            (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+
+    static const char* stateNames[] = { "ok", "link-down", "rx-stalled", "phy-dead" };
+    int state = phyDead ? 3 : (rxStalled ? 2 : (phyLink ? 0 : 1));
+    if (state != _ethDiagLastState)
+    {
+        LOG_W(MODULE_PREFIX, "EthDiag STATE %s -> %s | %s",
+                _ethDiagLastState < 0 ? "start" : stateNames[_ethDiagLastState], stateNames[state], diagStr);
+        _ethDiagLastState = state;
+        _ethDiagLastReportMs = nowMs;
+    }
+    else if (Raft::isTimeout(nowMs, _ethDiagLastReportMs, ETH_DIAG_REPORT_MS))
+    {
+        LOG_I(MODULE_PREFIX, "%s", diagStr);
+        _ethDiagLastReportMs = nowMs;
+    }
+}
+
 void NetworkSystem::ethEventHandler(void *arg, int32_t event_id, void *pEventData)
 {
     switch (event_id)
@@ -1799,6 +1913,7 @@ void NetworkSystem::ethEventHandler(void *arg, int32_t event_id, void *pEventDat
         setConnInfoStr(_ethMACAddress, ethMACAddress);
         xEventGroupSetBits(_networkRTOSEventGroup, ETH_CONNECTED_BIT);
         LOG_NETWORK_EVENT_INFO(MODULE_PREFIX, "Ethernet Link Up HW Addr %s", ethMACAddress.c_str());
+        __atomic_fetch_or(&_ethDiagEventsPending, ETH_DIAG_EVT_LINK_UP, __ATOMIC_RELAXED);
         break;
     }
     case ETHERNET_EVENT_DISCONNECTED:
@@ -1806,13 +1921,16 @@ void NetworkSystem::ethEventHandler(void *arg, int32_t event_id, void *pEventDat
         xEventGroupClearBits(_networkRTOSEventGroup, ETH_CONNECTED_BIT);
         setConnInfoStr(_ethMACAddress, "");
         LOG_NETWORK_EVENT_INFO(MODULE_PREFIX, "Ethernet Link Down");
+        __atomic_fetch_or(&_ethDiagEventsPending, ETH_DIAG_EVT_LINK_DOWN, __ATOMIC_RELAXED);
         break;
     }
     case ETHERNET_EVENT_START:
         LOG_NETWORK_EVENT_INFO(MODULE_PREFIX, "Ethernet Started");
+        __atomic_fetch_or(&_ethDiagEventsPending, ETH_DIAG_EVT_START, __ATOMIC_RELAXED);
         break;
     case ETHERNET_EVENT_STOP:
         LOG_NETWORK_EVENT_INFO(MODULE_PREFIX, "Ethernet Stopped");
+        __atomic_fetch_or(&_ethDiagEventsPending, ETH_DIAG_EVT_STOP, __ATOMIC_RELAXED);
         break;
     default:
         break;
@@ -1885,6 +2003,7 @@ void NetworkSystem::ipEventHandler(void *arg, int32_t event_id, void *pEventData
         // Set event group bit
         xEventGroupSetBits(_networkRTOSEventGroup, ETH_IP_CONNECTED_BIT);
         LOG_NETWORK_EVENT_INFO(MODULE_PREFIX, "Ethernet got IP %s", ipAddrStr);
+        __atomic_fetch_or(&_ethDiagEventsPending, ETH_DIAG_EVT_GOT_IP, __ATOMIC_RELAXED);
         // Defer mDNS setup to loop so network stack is fully settled
         requestMDNSSetup();
         break;
@@ -1894,6 +2013,7 @@ void NetworkSystem::ipEventHandler(void *arg, int32_t event_id, void *pEventData
         setConnInfoStr(_ethIPV4Addr, "");
         xEventGroupClearBits(_networkRTOSEventGroup, ETH_IP_CONNECTED_BIT);
         LOG_NETWORK_EVENT_INFO(MODULE_PREFIX, "Ethernet lost IP");
+        __atomic_fetch_or(&_ethDiagEventsPending, ETH_DIAG_EVT_LOST_IP, __ATOMIC_RELAXED);
         break;
     }
 #endif
