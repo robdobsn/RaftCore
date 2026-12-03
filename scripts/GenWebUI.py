@@ -7,6 +7,7 @@ from pathlib import Path
 import os
 import subprocess
 import gzip
+import shutil
 import sys
 
 # Script to generate WebUI with a parcel build
@@ -68,6 +69,14 @@ def generateWebUI(sourceFolder, destFolder, gzipContent, distFolder, npmInstall,
             _log.error("GenWebUI failed to npm install")
             return rslt.returncode
         
+    # Empty the npm run build output folder first: Parcel (like most bundlers) never removes old output, so
+    # the content-hashed bundles of every earlier build would still be there, all of them would be copied
+    # into the file system image, and the image would grow by one bundle on every rebuild
+    buildFolder = os.path.join(sourceFolder, distFolder)
+    if os.path.isdir(buildFolder):
+        _log.info(f"Emptying {buildFolder}")
+        shutil.rmtree(buildFolder, ignore_errors=True)
+
     # Execute npm run build in the source folder
     # Copy the resulting files to the destination folder
     rslt = subprocess.run(["npm", "run", "build"], cwd=sourceFolder)
@@ -75,8 +84,6 @@ def generateWebUI(sourceFolder, destFolder, gzipContent, distFolder, npmInstall,
         _log.error("GenWebUI failed to build Web UI")
         return rslt.returncode
     
-    # Locate the npm run build output folder
-    buildFolder = os.path.join(sourceFolder, distFolder)
 
     # Files to include in the destination folder
     extensions_to_include = ['.html', '.js', '.css']
