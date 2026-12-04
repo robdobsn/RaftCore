@@ -144,6 +144,10 @@ void SysManager::preSetup()
     // Reboot if disconnected for N minutes
     _rebootIfDiscMins = sysManConfig.getLong("rebootIfDiscMins", 0);
 
+    // Reboot if no packets have been received for N minutes (catches a stalled Ethernet receive path, where the
+    // device keeps its IP address so rebootIfDiscMins never fires; needs Ethernet and CONFIG_LWIP_STATS=y)
+    _rebootIfNoRxMins = sysManConfig.getLong("rebootIfNoRxMins", 0);
+
     // Pause WiFi for BLE
     _pauseWiFiForBLE = sysManConfig.getBool("pauseWiFiforBLE", 0);
 
@@ -167,12 +171,13 @@ void SysManager::preSetup()
                 "N/A"
 #endif
             );
-    LOG_I(MODULE_PREFIX, "loopSleepMs %d slowSysModThresholdUs %d monitorPeriodMs %d rebootAfterNHours %d rebootIfDiscMins %d supervisorEnable %s systemUniqueString %s altHwPrefix %s",
+    LOG_I(MODULE_PREFIX, "loopSleepMs %d slowSysModThresholdUs %d monitorPeriodMs %d rebootAfterNHours %d rebootIfDiscMins %d rebootIfNoRxMins %d supervisorEnable %s systemUniqueString %s altHwPrefix %s",
                 _loopSleepMs,
                 _slowSysModThresholdUs,
                 _monitorPeriodMs,
                 _rebootAfterNHours, 
                 _rebootIfDiscMins,
+                _rebootIfNoRxMins,
                 _supervisorEnable ? "Y" : "N",
                 _systemUniqueString.c_str(),
                 _altHardwareRevisionPrefix.c_str());
@@ -516,6 +521,18 @@ void SysManager::loop()
             }
         }
     }
+#ifdef ESP_PLATFORM
+    if ((_rebootIfNoRxMins != 0) && networkSystem.isNetworkWanted())
+    {
+        uint32_t msSinceLastRx = 0;
+        if (networkSystem.getMsSinceLastRx(msSinceLastRx) && (msSinceLastRx > _rebootIfNoRxMins * 60000UL))
+        {
+            LOG_W(MODULE_PREFIX, "Rebooting after %d mins with no packets received", _rebootIfNoRxMins);
+            delay(500);
+            systemRestartNow();
+        }
+    }
+#endif
 #endif
 
     // Sleep the task
