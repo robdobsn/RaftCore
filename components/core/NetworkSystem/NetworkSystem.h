@@ -71,6 +71,10 @@ public:
     bool isEthConnectedWithIP() const;
     bool isIPConnected() const;
 
+    // Time since a packet was last received (needs Ethernet and CONFIG_LWIP_STATS=y; counted by the Ethernet
+    // diagnostics). Returns false if this can't be measured
+    bool getMsSinceLastRx(uint32_t& msSinceLastRx) const;
+
     // Get JSON info
     String getSettingsJSON(bool includeBraces) const;
     String getConnStateJSON(bool includeBraces, bool staInfo, bool apInfo, bool ethInfo, bool useBeforePauseValue) const;

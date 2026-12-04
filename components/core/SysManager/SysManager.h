@@ -368,6 +368,9 @@ private:
     // If 0 then no reboot
     uint32_t _rebootIfDiscMins = 0;
 
+    // System reboot after N minutes with no packets received (0 = off)
+    uint32_t _rebootIfNoRxMins = 0;
+
     // Last time network connected
     uint32_t _rebootLastNetConnMs = 0;
 
