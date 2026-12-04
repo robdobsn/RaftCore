@@ -75,6 +75,7 @@ public:
         // Ethernet settings
         ethLanChip = getChipEnum(configPrefixed.getString("ethLanChip", ""));
         powerPin = configPrefixed.getLong("ethPowerPin", -1);
+        powerOffMs = configPrefixed.getLong("ethPowerOffMs", DEFAULT_ETH_POWER_OFF_MS);
         smiMDCPin = configPrefixed.getLong("ethMDCPin", -1);
         smiMDIOPin = configPrefixed.getLong("ethMDIOPin", -1);
         phyAddr = configPrefixed.getLong("ethPhyAddr", -1);
@@ -157,6 +158,11 @@ public:
     // Ethernet
     EthLanChip ethLanChip = ETH_CHIP_TYPE_NONE;
     int powerPin = -1;
+    // Time the PHY power pin is held off before power-on at Ethernet start (0 = just turn on). A software reset
+    // doesn't remove PHY power, and on the Olimex ESP32-POE-ISO (LAN8720) the PHY is then left unable to receive
+    // until a real power cycle - so the PHY is power-cycled on every start
+    static const int DEFAULT_ETH_POWER_OFF_MS = 500;
+    int powerOffMs = DEFAULT_ETH_POWER_OFF_MS;
     int smiMDCPin = -1;
     int smiMDIOPin = -1;
     int phyAddr = 0;

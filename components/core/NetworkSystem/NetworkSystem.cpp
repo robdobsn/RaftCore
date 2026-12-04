@@ -1385,9 +1385,10 @@ bool NetworkSystem::startEthernet()
     esp_event_handler_instance_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, &networkEventHandler, nullptr, nullptr);
 
     // Debug
-    LOG_I(MODULE_PREFIX, "startEthernet - lanChip %d phyAddr %d phyRstPin %d smiMDCPin %d smiMDIOPin %d powerPin %d",
+    LOG_I(MODULE_PREFIX, "startEthernet - lanChip %d phyAddr %d phyRstPin %d smiMDCPin %d smiMDIOPin %d powerPin %d powerOffMs %d",
                 _networkSettings.ethLanChip, _networkSettings.phyAddr, _networkSettings.phyRstPin,
-                _networkSettings.smiMDCPin, _networkSettings.smiMDIOPin, _networkSettings.powerPin);
+                _networkSettings.smiMDCPin, _networkSettings.smiMDIOPin, _networkSettings.powerPin,
+                _networkSettings.powerOffMs);
                 
     if (!_networkSettings.enableEthernet || (_networkSettings.ethLanChip == NetworkSettings::ETH_CHIP_TYPE_NONE))
     {
@@ -1541,6 +1542,14 @@ bool NetworkSystem::startEthernet()
         powerPinConfig.pull_down_en = GPIO_PULLDOWN_DISABLE;
         powerPinConfig.intr_type = GPIO_INTR_DISABLE;
         gpio_config(&powerPinConfig);
+
+        // Power-cycle the PHY: after a software reset the pin may still be driving the PHY's power (GPIOs keep their
+        // state through some resets), so the PHY would keep whatever state it was in - turn it off first
+        if (_networkSettings.powerOffMs > 0)
+        {
+            gpio_set_level((gpio_num_t) _networkSettings.powerPin, 0);
+            vTaskDelay(pdMS_TO_TICKS(_networkSettings.powerOffMs));
+        }
         gpio_set_level((gpio_num_t) _networkSettings.powerPin, 1);
         vTaskDelay(pdMS_TO_TICKS(10));
     }
