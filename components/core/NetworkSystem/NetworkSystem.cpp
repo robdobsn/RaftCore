@@ -324,16 +324,27 @@ void NetworkSystem::loop()
         setupMDNS();
     }
 
-    // Handle time sync
+    // Handle time sync - over whichever interface has an IP (WiFi STA or Ethernet)
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
-    if (isWifiStaConnectedWithIP())
+    if (isWifiStaConnectedWithIP() || isEthConnectedWithIP())
     {
         // Check time of last time sync
         if (!_timeSyncInitialDone || Raft::isTimeout(millis(), _timeSyncLastMs, TIME_SYNC_INTERVAL_MS))
         {
             _timeSyncLastMs = millis();
+            bool sntpInitialised = _timeSyncInitialDone;
             _timeSyncInitialDone = true;
-            if (!_networkSettings.ntpServer.isEmpty())
+            if (_networkSettings.ntpServer.isEmpty())
+            {
+                // No NTP server configured
+            }
+            else if (sntpInitialised)
+            {
+                // SNTP is already running (lwIP re-syncs every CONFIG_LWIP_SNTP_UPDATE_DELAY) - initialising
+                // it again would fail with ESP_ERR_INVALID_STATE, so just ask for a sync now
+                esp_netif_sntp_start();
+            }
+            else
             {
                 // Config
                 esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(_networkSettings.ntpServer.c_str());
